@@ -1,0 +1,112 @@
+diff --git a/src/video/video_driver.hpp b/src/video/video_driver.hpp
+--- a/src/video/video_driver.hpp
++++ b/src/video/video_driver.hpp
+@@ -288,6 +288,9 @@
+ 	 */
+ 	virtual void Paint() {}
+ 
++	/** Capture renderer data with the game-state lock held. */
++	virtual void CaptureFrameState() {}
++
+ 	/**
+ 	 * Process any pending palette animation.
+ 	 */
+diff --git a/src/video/video_driver.cpp b/src/video/video_driver.cpp
+--- a/src/video/video_driver.cpp
++++ b/src/video/video_driver.cpp
+@@ -154,6 +154,7 @@
+ 			}
+ 
+ 			this->PopulateSystemSprites();
++			this->CaptureFrameState();
+ 		}
+ 
+ 		this->CheckPaletteAnim();
+diff --git a/src/video/d3d11_v.cpp b/src/video/d3d11_v.cpp
+--- a/src/video/d3d11_v.cpp
++++ b/src/video/d3d11_v.cpp
+@@ -25,6 +25,10 @@
+ #include <d3d11.h>
+ #include <d3dcompiler.h>
+ 
++#include "../renderer3d/d3d11_terrain_preview.h"
++#include "../tile_map.h"
++#include "../progress.h"
++
+ #include "../safeguards.h"
+ 
+ extern bool _window_maximize; ///< Declared in win32_v.cpp.
+@@ -177,6 +181,7 @@
+ 	}
+ 
+ 	void Paint() override;
++	void CaptureFrameState() override;
+ 
+ 	bool AllocateBackingStore(int w, int h, bool force = false) override;
+ 	void *GetVideoPointer() override;
+@@ -189,6 +194,12 @@
+ 	void DestroySwapchain();
+ 
+ private:
++	bool terrain_preview_enabled = false;
++	float terrain_yaw = 45.0f;
++	open3d::D3D11TerrainPreview terrain_preview;
++	open3d::TerrainRegion terrain_snapshot;
++	std::chrono::steady_clock::time_point next_terrain_capture{};
++
+ 	ComPtr<ID3D11Device> device; ///< D3D11 device.
+ 	ComPtr<ID3D11DeviceContext> device_ctx; ///< D3D11 device context.
+ 
+@@ -437,6 +448,15 @@
+ 	std::string_view err = InitD3D();
+ 	if (!err.empty()) return err;
+ 
++	this->terrain_preview_enabled = GetDriverParamBool(param, "open3d");
++	if (this->terrain_preview_enabled) {
++		this->terrain_yaw = static_cast<float>(GetDriverParamInt(param, "yaw", 45) % 360);
++		if (!this->terrain_preview.Init(this->device.Get(), CompileShader)) {
++			Debug(Facility::Driver, Severity::Error, "Open3D preview initialization failed; using classic rendering");
++			this->terrain_preview_enabled = false;
++		}
++	}
++
+ 	this->Initialize();
+ 
+ 	/* Don't use legacy MakeWindow fullscreen handling, handle this later in ToggleFullscreen.
+@@ -715,6 +735,22 @@
+ 	this->anim_pitch = 0;
+ }
+ 
++void VideoDriver_Win32D3D11::CaptureFrameState()
++{
++	if (!this->terrain_preview_enabled) return;
++	if ((_game_mode != GameMode::Normal && _game_mode != GameMode::Editor) ||
++			_switch_mode != SwitchMode::None || HasModalProgress()) {
++		this->terrain_snapshot = {};
++		this->next_terrain_capture = {};
++		return;
++	}
++	const auto now = std::chrono::steady_clock::now();
++	if (now < this->next_terrain_capture) return;
++	this->next_terrain_capture = now + std::chrono::milliseconds(250);
++	this->terrain_snapshot = open3d::CaptureRegion(Map::SizeX(), Map::SizeY(),
++		[](uint x, uint y) { return TileHeight(TileXY(x, y)); });
++}
++
+ void VideoDriver_Win32D3D11::Paint()
+ {
+ 	PerformanceMeasurer framerate(PerformanceElement::Video);
+@@ -779,6 +815,13 @@
+ 	device_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+ 	device_ctx->Draw(4, 0);
+ 
++	if (this->terrain_preview_enabled && !this->terrain_preview.Draw(this->device.Get(), this->device_ctx.Get(),
++			this->rendertarget.Get(), this->terrain_snapshot, static_cast<UINT>(_screen.width),
++			static_cast<UINT>(_screen.height), this->terrain_yaw)) {
++		Debug(Facility::Driver, Severity::Error, "Open3D preview draw failed; using classic rendering");
++		this->terrain_preview_enabled = false;
++	}
++
+ 	device_ctx->ClearState();
+ 
+ 	UINT swap_flags = (!_video_vsync && !this->dxgi_fullscreen && (this->dxgi_flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)) ? DXGI_PRESENT_ALLOW_TEARING : 0;
